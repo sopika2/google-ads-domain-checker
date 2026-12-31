@@ -2,7 +2,7 @@
  * Input resolution: defaults, clamping and target normalisation. Pure, no Apify dependency.
  */
 
-import { normalizeAdvertiserIds, normalizeDomains } from './normalize.js';
+import { normalizeAdvertiserIds, normalizeDomains, toEntryList } from './normalize.js';
 import { resolveRegion, type ResolvedRegion } from './regions.js';
 import type { ActorInput, Mode, Target } from './types.js';
 
@@ -83,6 +83,12 @@ export function resolveInput(input: ActorInput | null | undefined): ResolvedInpu
 
     const domains = normalizeDomains(raw.domains);
     const advertisers = normalizeAdvertiserIds(raw.advertiserIds);
+    const wrongType: string[] = [];
+    for (const [field, value] of [['domains', raw.domains], ['advertiserIds', raw.advertiserIds]] as const) {
+        if (value !== undefined && value !== null && toEntryList(value) === null) {
+            wrongType.push(`${field} must be a list of strings or one comma/newline-separated string, got ${typeof value}`);
+        }
+    }
     let targets: Target[] = [
         ...domains.values.map((value): Target => ({ kind: 'domain', value })),
         ...advertisers.values.map((value): Target => ({ kind: 'advertiser', value })),
@@ -109,7 +115,32 @@ export function resolveInput(input: ActorInput | null | undefined): ResolvedInpu
         requestDelayMs: clampInt(raw.requestDelayMs, DEFAULTS.requestDelayMs, LIMITS.requestDelayMs),
         maxConcurrency: clampInt(raw.maxConcurrency, DEFAULTS.maxConcurrency, LIMITS.maxConcurrency),
         targets,
-        invalidInputs: [...domains.invalid, ...advertisers.invalid],
+        invalidInputs: [...wrongType, ...domains.invalid, ...advertisers.invalid],
         truncatedTargets,
     };
+}
+
+/** The domains the input schema prefills; named in the empty-input error so a caller knows what to send. */
+export const EXAMPLE_DOMAINS = ['nike.com', 'booking.com', 'shopify.com'] as const;
+
+/**
+ * Message for a run that has no usable target. Deliberately does NOT fall back to the example domains:
+ * a run nobody asked for would be charged per domain.
+ */
+export function noTargetsMessage(raw: ActorInput | null | undefined, invalidInputs: readonly string[]): string {
+    const example = JSON.stringify({ domains: EXAMPLE_DOMAINS, mode: 'check' });
+    const parts = [
+        'No valid targets: provide at least one domain in "domains" (a list of strings, or one comma- or newline-separated string), or an AR... id in "advertiserIds".',
+    ];
+    if (raw === null || raw === undefined || Object.keys(raw).length === 0) {
+        parts.push('The input was empty.');
+    } else if (raw.domains === undefined && raw.advertiserIds === undefined) {
+        parts.push(`The input has no "domains" or "advertiserIds" field (received: ${Object.keys(raw).slice(0, 10).join(', ')}).`);
+    }
+    if (invalidInputs.length > 0) {
+        const shown = invalidInputs.slice(0, 5).map((v) => JSON.stringify(v)).join(', ');
+        parts.push(`${invalidInputs.length} entr${invalidInputs.length === 1 ? 'y was' : 'ies were'} rejected: ${shown}${invalidInputs.length > 5 ? ', ...' : ''}.`);
+    }
+    parts.push(`Example input: ${example}. Nothing was charged.`);
+    return parts.join(' ');
 }

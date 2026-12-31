@@ -24,10 +24,37 @@ export const RATE_LIMIT_FATAL_MESSAGE = 'Google is rate-limiting every exit IP; 
 export const TRANSPORT_FATAL_MESSAGE =
     'Proxy or network is failing on every request; check the proxy configuration (group access, password) and rerun';
 
+export function isProxyFatalMessage(message: string): boolean {
+    return PROXY_FATAL_RE.test(message);
+}
+
 const BLOCK_BODY_RE = /recaptcha|unusual traffic|\/sorry\//i;
 const SORRY_LOCATION_RE = /google\.com\/sorry|\/sorry\//i;
 /** Errors that mean the proxy itself refused us; retrying on the same configuration cannot help. */
-const PROXY_FATAL_RE = /proxy responded with|proxy url protocol|407/i;
+const PROXY_FATAL_RE =
+    /proxy responded with|proxy url protocol|proxy authentication required|\b(?:status(?: code)?|http(?:\/\d(?:\.\d)?)?|code)\s*:?\s*407\b|\b407\s+proxy\b/i;
+
+/** Longest pause honoured from a Retry-After header. */
+export const MAX_RETRY_AFTER_MS = 60_000;
+/** Upper bound of the random extra wait added to each retry pause (fraction of the base wait). */
+export const RETRY_JITTER_RATIO = 0.5;
+
+/** Parse a Retry-After header (delta-seconds or HTTP date) into milliseconds, capped; null when absent or invalid. */
+export function parseRetryAfter(value: string | undefined, nowMs: number): number | null {
+    if (value === undefined) return null;
+    const v = value.trim();
+    if (v === '') return null;
+    let ms: number;
+    if (/^\d+(?:\.\d+)?$/.test(v)) {
+        ms = Number(v) * 1000;
+    } else {
+        const at = Date.parse(v);
+        if (Number.isNaN(at)) return null;
+        ms = at - nowMs;
+    }
+    if (!Number.isFinite(ms)) return null;
+    return Math.min(MAX_RETRY_AFTER_MS, Math.max(0, Math.round(ms)));
+}
 
 // ---------------------------------------------------------------------------------------------
 // Errors
@@ -41,6 +68,8 @@ export class BlockedError extends Error {
         public readonly kind: BlockKind,
         public readonly statusCode: number,
         message?: string,
+        /** Milliseconds asked for by a Retry-After header, if any. */
+        public readonly retryAfterMs: number | null = null,
     ) {
         super(message ?? `Blocked by Google (${kind}, HTTP ${statusCode})`);
     }
@@ -226,6 +255,8 @@ export interface AtcMetrics {
     max_consecutive_blocked: number;
     max_consecutive_transport_failures: number;
     pagination_guard_hits: number;
+    /** Times a worker waited for the shared cooldown after another worker was blocked. */
+    shared_cooldown_waits: number;
 }
 
 export interface AtcClientOptions {
@@ -247,6 +278,8 @@ export interface AtcClientOptions {
     sleep?: (ms: number) => Promise<void>;
     now?: () => number;
     log?: AtcLogger;
+    /** Source of jitter in [0, 1); injectable for tests. */
+    random?: () => number;
 }
 
 export interface Session {
@@ -297,7 +330,12 @@ export class AtcClient {
         max_consecutive_blocked: 0,
         max_consecutive_transport_failures: 0,
         pagination_guard_hits: 0,
+        shared_cooldown_waits: 0,
     };
+
+    /** Shared across all workers: no request starts before this time (set when Google blocks a request). */
+    private cooldownUntil = 0;
+    private readonly random: () => number;
 
     private consecutiveBlocked = 0;
     private consecutiveTransportFailures = 0;
@@ -334,6 +372,18 @@ export class AtcClient {
         this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
         this.now = options.now ?? (() => Date.now());
         this.log = options.log ?? defaultLogger;
+        this.random = options.random ?? Math.random;
+    }
+
+    /** Base retry wait for a retry number, plus up to RETRY_JITTER_RATIO of random jitter. */
+    private retryWait(retryIndex: number): number {
+        const base = this.retryWaitsMs[Math.min(retryIndex, this.retryWaitsMs.length - 1)] ?? 0;
+        return Math.round(base * (1 + RETRY_JITTER_RATIO * this.random()));
+    }
+
+    /** Make every worker pause for at least `ms` before its next request. */
+    private extendCooldown(ms: number): void {
+        if (ms > 0) this.cooldownUntil = Math.max(this.cooldownUntil, this.now() + ms);
     }
 
     get consecutiveBlockedCount(): number {
@@ -457,13 +507,21 @@ export class AtcClient {
         for (let attempt = 0; attempt < this.maxAttempts; attempt++) {
             if (attempt > 0) {
                 if (!shouldContinue()) throw new StoppedError(`Run stopping; not retrying ${target.value}`);
-                const wait = this.retryWaitsMs[Math.min(attempt - 1, this.retryWaitsMs.length - 1)] ?? 0;
+                if (!(lastError instanceof BlockedError)) {
+                    const wait = this.retryWait(attempt - 1);
+                    this.metrics.retries++;
+                    this.log.info(`Retry ${attempt}/${this.maxAttempts - 1} for ${target.value} after ${wait} ms`, {
+                        reason: lastError?.message,
+                    });
+                    await this.sleep(wait);
+                    if (!shouldContinue()) throw new StoppedError(`Run stopping; not retrying ${target.value}`);
+                } else {
+                // Blocked: the shared cooldown (backoff + jitter, or Retry-After) is awaited in pace() before the retry.
                 this.metrics.retries++;
-                this.log.info(`Retry ${attempt}/${this.maxAttempts - 1} for ${target.value} after ${wait} ms`, {
+                this.log.info(`Retry ${attempt}/${this.maxAttempts - 1} for ${target.value} on a fresh session after the shared cooldown`, {
                     reason: lastError?.message,
                 });
-                await this.sleep(wait);
-                if (!shouldContinue()) throw new StoppedError(`Run stopping; not retrying ${target.value}`);
+                }
             }
             try {
                 return await this.fetchPage(target, cursor, pageSize, sessionRef.current);
@@ -517,14 +575,15 @@ export class AtcClient {
         this.metrics.bytes += Buffer.byteLength(body, 'utf8');
 
         const status = res.statusCode;
-        if (status === 429) return this.blocked('http_429', status, target);
-        if (status === 403) return this.blocked('http_403', status, target);
+        const retryAfterMs = parseRetryAfter(headerValue(res.headers, 'retry-after'), Date.now());
+        if (status === 429) return this.blocked('http_429', status, target, undefined, retryAfterMs);
+        if (status === 403) return this.blocked('http_403', status, target, undefined, retryAfterMs);
         if (status >= 300 && status < 400) {
             const location = headerValue(res.headers, 'location') ?? '';
-            if (SORRY_LOCATION_RE.test(location)) return this.blocked('captcha_redirect', status, target, location);
+            if (SORRY_LOCATION_RE.test(location)) return this.blocked('captcha_redirect', status, target, location, retryAfterMs);
         }
         // A captcha / "unusual traffic" interstitial is a block whatever status code carries it.
-        if (status !== 200 && BLOCK_BODY_RE.test(body)) return this.blocked('captcha_body', status, target);
+        if (status !== 200 && BLOCK_BODY_RE.test(body)) return this.blocked('captcha_body', status, target, undefined, retryAfterMs);
         if (status >= 300 && status < 400) {
             const location = headerValue(res.headers, 'location') ?? '';
             this.metrics.transient_errors++;
@@ -545,7 +604,7 @@ export class AtcClient {
             return page;
         } catch (err) {
             if (err instanceof ParseError) {
-                if (BLOCK_BODY_RE.test(body)) return this.blocked('captcha_body', status, target);
+                if (BLOCK_BODY_RE.test(body)) return this.blocked('captcha_body', status, target, undefined, retryAfterMs);
                 this.metrics.transient_errors++;
                 throw new TransientError(`Unparseable response for ${target.value}: ${err.message}`);
             }
@@ -554,6 +613,13 @@ export class AtcClient {
     }
 
     private async pace(session: Session): Promise<void> {
+        // Shared cooldown: after any block, every worker waits until the cooldown ends (it may be extended meanwhile).
+        for (let guard = 0; guard < 50; guard++) {
+            const shared = this.cooldownUntil - this.now();
+            if (shared <= 0) break;
+            this.metrics.shared_cooldown_waits++;
+            await this.sleep(shared);
+        }
         if (session.lastRequestAt === 0 || this.requestDelayMs === 0) return;
         const wait = session.lastRequestAt + this.requestDelayMs - this.now();
         if (wait > 0) await this.sleep(wait);
@@ -576,7 +642,7 @@ export class AtcClient {
         throw new TransientError(`Network error for ${target.value}: ${message}`);
     }
 
-    private blocked(kind: BlockKind, status: number, target: Target, detail?: string): never {
+    private blocked(kind: BlockKind, status: number, target: Target, detail?: string, retryAfterMs: number | null = null): never {
         if (kind === 'http_429') this.metrics.blocked_429++;
         else if (kind === 'http_403') this.metrics.blocked_403++;
         else if (kind === 'captcha_redirect') this.metrics.captcha_redirects++;
@@ -587,10 +653,13 @@ export class AtcClient {
         this.log.warning(`Blocked (${kind}, HTTP ${status}) on ${target.value}; consecutive blocks: ${this.consecutiveBlocked}`, {
             detail,
         });
+        // Back off globally: the pause grows with the consecutive-block streak, plus jitter, or Retry-After if longer.
+        const streakIndex = Math.min(this.consecutiveBlocked - 1, this.retryWaitsMs.length - 1);
+        this.extendCooldown(Math.max(this.retryWait(Math.max(0, streakIndex)), retryAfterMs ?? 0));
         if (this.consecutiveBlocked >= this.maxConsecutiveBlocked) {
             throw new RateLimitFatalError(this.consecutiveBlocked);
         }
-        throw new BlockedError(kind, status);
+        throw new BlockedError(kind, status, undefined, retryAfterMs);
     }
 }
 

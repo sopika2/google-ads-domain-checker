@@ -56,9 +56,20 @@ describe('normalizeDomains', () => {
         expect(result.invalid).toEqual(['not valid!']);
     });
 
-    it('returns empty lists for non-arrays', () => {
+    it('returns empty lists for missing or non-list values', () => {
         expect(normalizeDomains(undefined)).toEqual({ values: [], invalid: [] });
-        expect(normalizeDomains('nike.com')).toEqual({ values: [], invalid: [] });
+        expect(normalizeDomains(42)).toEqual({ values: [], invalid: [] });
+    });
+
+    it('accepts a comma-, semicolon- or newline-separated string and such items inside a list', () => {
+        expect(normalizeDomains('nike.com, booking.com\nshopify.com; https://www.adidas.com/x').values).toEqual([
+            'nike.com',
+            'booking.com',
+            'shopify.com',
+            'adidas.com',
+        ]);
+        expect(normalizeDomains(['nike.com, puma.com', 'nike.com']).values).toEqual(['nike.com', 'puma.com']);
+        expect(normalizeDomains('nike.com, not valid!').invalid).toEqual(['not valid!']);
     });
 });
 
@@ -81,5 +92,12 @@ describe('normalizeAdvertiserId(s)', () => {
         const result = normalizeAdvertiserIds(['AR16735076323512287233', 'ar16735076323512287233', 'bogus', '']);
         expect(result.values).toEqual(['AR16735076323512287233']);
         expect(result.invalid).toEqual(['bogus']);
+    });
+
+    it('accepts advertiser ids as one separated string', () => {
+        expect(normalizeAdvertiserIds('AR16735076323512287233, ar16735076323512287233\nAR09595561223982678017').values).toEqual([
+            'AR16735076323512287233',
+            'AR09595561223982678017',
+        ]);
     });
 });

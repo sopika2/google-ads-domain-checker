@@ -59,8 +59,10 @@ export type Target =
     | { kind: 'advertiser'; value: string };
 
 export interface ActorInput {
-    domains?: string[];
-    advertiserIds?: string[];
+    /** A list, or one comma/semicolon/newline-separated string. */
+    domains?: string[] | string;
+    /** A list, or one comma/semicolon/newline-separated string. */
+    advertiserIds?: string[] | string;
     mode?: Mode;
     region?: string;
     sampleSize?: number;

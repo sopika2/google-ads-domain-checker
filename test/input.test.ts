@@ -90,3 +90,49 @@ describe('resolveInput', () => {
         expect(r.targets[0]).toEqual({ kind: 'domain', value: 'd0.example' });
     });
 });
+
+describe('resolveInput with pasted strings and rejected entries', () => {
+    it('accepts domains and advertiserIds as comma/newline separated strings',
+        () => {
+            const r = resolveInput({
+                domains: 'nike.com, https://www.booking.com/\nshopify.com',
+                advertiserIds: 'AR16735076323512287233; AR09595561223982678017',
+            });
+            expect(r.targets).toEqual([
+                { kind: 'domain', value: 'nike.com' },
+                { kind: 'domain', value: 'booking.com' },
+                { kind: 'domain', value: 'shopify.com' },
+                { kind: 'advertiser', value: 'AR16735076323512287233' },
+                { kind: 'advertiser', value: 'AR09595561223982678017' },
+            ]);
+        });
+
+    it('reports a field of the wrong type as a rejected entry', () => {
+        const r = resolveInput({ domains: 42 as unknown as string[] });
+        expect(r.targets).toEqual([]);
+        expect(r.invalidInputs).toEqual(['domains must be a list of strings or one comma/newline-separated string, got number']);
+    });
+
+    it('maps region UK to GB', () => {
+        expect(resolveInput({ region: 'UK' }).region).toEqual({ label: 'GB', code: 2826 });
+    });
+});
+
+describe('noTargetsMessage', () => {
+    it('explains an empty or template input and shows an example, without promising a fallback run', async () => {
+        const { noTargetsMessage } = await import('../src/input.js');
+        const template = noTargetsMessage({ helloWorld: 123 } as never, []);
+        expect(template).toMatch(/No valid targets/);
+        expect(template).toContain('received: helloWorld');
+        expect(template).toContain('"domains":["nike.com","booking.com","shopify.com"]');
+        expect(template).toContain('Nothing was charged');
+        expect(noTargetsMessage(null, [])).toContain('The input was empty.');
+        expect(noTargetsMessage({}, [])).toContain('The input was empty.');
+    });
+
+    it('lists rejected entries', async () => {
+        const { noTargetsMessage } = await import('../src/input.js');
+        const msg = noTargetsMessage({ domains: ['not valid!'] }, ['not valid!']);
+        expect(msg).toContain('1 entry was rejected: "not valid!"');
+    });
+});

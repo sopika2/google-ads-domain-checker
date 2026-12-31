@@ -9,6 +9,7 @@
                 "fields": [
                     "domain",
                     "status",
+                    "error",
                     "is_advertising_now",
                     "advertiser_name",
                     "advertiser_id",
@@ -27,6 +28,7 @@
                 "properties": {
                     "domain": { "label": "Domain", "format": "text" },
                     "status": { "label": "Status", "format": "text" },
+                    "error": { "label": "Error", "format": "text" },
                     "is_advertising_now": { "label": "Advertising now", "format": "boolean" },
                     "advertiser_name": { "label": "Advertiser", "format": "text" },
                     "advertiser_id": { "label": "Advertiser ID", "format": "text" },

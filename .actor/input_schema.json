@@ -7,14 +7,14 @@
         "domains": {
             "title": "Domains",
             "type": "array",
-            "description": "Domains to check, one per line. Full URLs are accepted: the scheme, the www. prefix, the path and the query are stripped, the host is lower-cased and duplicates are removed. Soft cap 10,000 per run.",
+            "description": "Domains to check, one per line. Full URLs are accepted: the scheme, the www. prefix, the path and the query are stripped, the host is lower-cased and duplicates are removed. A comma- or newline-separated string is accepted too. Optional when advertiserIds is given; at least one target is needed. Soft cap 10,000 per run.",
             "editor": "stringList",
             "prefill": ["nike.com", "booking.com", "shopify.com"]
         },
         "advertiserIds": {
             "title": "Advertiser IDs (experimental)",
             "type": "array",
-            "description": "Optional Google advertiser IDs (AR followed by digits), one per line, checked in addition to the domains. Each ID is its own target: its rows carry the ID in the domain field and the advertiser id and name from Google. Verified working anonymously on 2026-10-28, but flagged experimental because one vendor reported HTTP 400 on this filter.",
+            "description": "Optional Google advertiser IDs (AR followed by digits), one per line or comma-separated, checked in addition to the domains. Each ID is its own target: its check rows carry the ID in the domain field (target_type advertiser_id); its ad rows have domain null because Google omits the domain for this search. Verified working anonymously on 2026-10-28, but flagged experimental because one vendor reported HTTP 400 on this filter.",
             "editor": "stringList",
             "default": []
         },
@@ -30,10 +30,10 @@
         "region": {
             "title": "Region",
             "type": "string",
-            "description": "ISO 3166-1 alpha-2 country code (for example US, GB, DE, HU) to restrict results to ads shown in that country, or anywhere for no restriction. Ad counts and samples differ by region.",
+            "description": "ISO 3166-1 alpha-2 country code (for example US, GB, DE, HU) to restrict results to ads shown in that country, or anywhere for no restriction. UK is accepted and treated as GB. Ad counts and samples differ by region.",
             "editor": "textfield",
             "default": "anywhere",
-            "pattern": "^([A-Za-z]{2}|anywhere)$"
+            "pattern": "^((?:[A-Za-z]{2}|[Uu]\\.[Kk]\\.?)|[A-Za-z]{3}|[Aa][Nn][Yy][Ww][Hh][Ee][Rr][Ee])$"
         },
         "sampleSize": {
             "title": "Sample size (check mode)",
@@ -42,7 +42,9 @@
             "default": 100,
             "minimum": 20,
             "maximum": 500,
-            "unit": "creatives"
+            "unit": "creatives",
+            "sectionCaption": "Advanced options",
+            "sectionDescription": "Tuning for sampling, change tracking and request pacing. The defaults are the known-safe settings; most runs do not need to change them."
         },
         "maxAdsPerDomain": {
             "title": "Max ads per domain (ads mode)",

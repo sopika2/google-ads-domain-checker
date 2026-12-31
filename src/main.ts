@@ -21,7 +21,8 @@ import {
 } from './atc.js';
 import { diffCreatives, type DiffResult } from './changes.js';
 import { buildAdRow, buildCheckRow, buildEndedAdRow, buildErrorRow, type DeriveContext } from './derive.js';
-import { planFetch, resolveInput, TARGET_SOFT_CAP } from './input.js';
+import { noTargetsMessage, planFetch, resolveInput, TARGET_SOFT_CAP } from './input.js';
+import { earlyFailureOutput, fatalOutcome, redactInput, redactUrl, type FailureCategory } from './runinfo.js';
 import type { ActorInput, AdRow, CheckRow, DomainState, RunMetrics, Target } from './types.js';
 
 export const EVENT_DOMAIN_CHECK = 'domain-check';
@@ -123,15 +124,30 @@ function pickCounters(m: RunMetrics): DeliveryCounters {
 async function main(): Promise<void> {
     const startedAt = new Date();
     const rawInput = await Actor.getInput<ActorInput>();
-    log.info('Input received', { input: rawInput });
+    log.info('Input received', { input: redactInput(rawInput) });
 
-    const input = resolveInput(rawInput);
+    const failEarly = async (category: FailureCategory, message: string, extra: { targetsTotal?: number; invalidInputs?: number } = {}) => {
+        try {
+            await Actor.setValue('OUTPUT', earlyFailureOutput(category, message, startedAt, extra));
+        } catch (err) {
+            log.warning(`Could not write OUTPUT: ${(err as Error).message}`);
+        }
+        await Actor.fail(redactUrl(message));
+    };
+
+    let input: ReturnType<typeof resolveInput>;
+    try {
+        input = resolveInput(rawInput);
+    } catch (err) {
+        await failEarly('invalid_region', (err as Error).message);
+        return;
+    }
     for (const bad of input.invalidInputs) log.warning(`Ignoring invalid target: ${JSON.stringify(bad)}`);
     if (input.truncatedTargets > 0) {
         log.warning(`Soft cap: only the first ${TARGET_SOFT_CAP} targets are processed; ${input.truncatedTargets} were dropped. Split the list across runs.`);
     }
     if (input.targets.length === 0) {
-        await Actor.fail('No valid targets: provide at least one domain in "domains" (or an AR... id in "advertiserIds").');
+        await failEarly('no_targets', noTargetsMessage(rawInput, input.invalidInputs), { invalidInputs: input.invalidInputs.length });
         return;
     }
 
@@ -149,7 +165,11 @@ async function main(): Promise<void> {
             const needed = [wantCheck ? EVENT_DOMAIN_CHECK : null, wantAds ? EVENT_AD_ROW : null].filter((e): e is string => !!e);
             const missing = needed.filter((e) => pricing.perEventPrices[e] === undefined);
             if (missing.length > 0) {
-                await Actor.fail(`Pay-per-event is active but the event(s) ${missing.join(', ')} are not defined for this actor in the Apify Console (Publication > Pay per event). Nothing was charged.`);
+                await failEarly(
+                    'pricing_config',
+                    `Pay-per-event is active but the event(s) ${missing.join(', ')} are not defined for this actor in the Apify Console (Publication > Pay per event). Nothing was charged.`,
+                    { targetsTotal: input.targets.length },
+                );
                 return;
             }
         }
@@ -157,7 +177,17 @@ async function main(): Promise<void> {
         log.info('Not running under pay-per-event pricing; rows are pushed without charging.');
     }
 
-    const proxyConfiguration = await createProxy(rawInput?.proxyConfiguration);
+    let proxyConfiguration: ProxyConfiguration | undefined;
+    try {
+        proxyConfiguration = await createProxy(rawInput?.proxyConfiguration);
+    } catch (err) {
+        await failEarly(
+            'proxy_configuration',
+            `Could not set up the proxy: ${redactUrl((err as Error).message)}. Check proxyConfiguration (Apify Proxy access and group, or the custom proxy URLs and their credentials). Nothing was charged.`,
+            { targetsTotal: input.targets.length },
+        );
+        return;
+    }
     const env = Actor.getEnv();
     const client = new AtcClient({
         getProxyUrl: async (sessionId) => (proxyConfiguration ? await proxyConfiguration.newUrl(sessionId) : undefined),
@@ -171,7 +201,19 @@ async function main(): Promise<void> {
         },
     });
 
-    const stateStore = input.trackChanges ? await Actor.openKeyValueStore(input.stateStoreName) : null;
+    let stateStore: Awaited<ReturnType<typeof Actor.openKeyValueStore>> | null = null;
+    if (input.trackChanges) {
+        try {
+            stateStore = await Actor.openKeyValueStore(input.stateStoreName);
+        } catch (err) {
+            await failEarly(
+                'state_store',
+                `Could not open the change-tracking key-value store "${input.stateStoreName}": ${(err as Error).message}. Check stateStoreName, or turn trackChanges off. Nothing was charged.`,
+                { targetsTotal: input.targets.length },
+            );
+            return;
+        }
+    }
     if (stateStore) log.info(`Change tracking ON, state store "${input.stateStoreName}"`);
     // Snapshots are per target and per region: different regions return different creative sets.
     const stateKeyFor = (t: Target) => (input.region.label === 'anywhere' ? t.value : `${t.value}_${input.region.label}`);
@@ -224,6 +266,13 @@ async function main(): Promise<void> {
         pagination_guard_hits: client.metrics.pagination_guard_hits,
         mode: input.mode,
         region: input.region.label,
+        invalid_inputs: input.invalidInputs.length,
+        errors_by_category: {
+            target_errors: metrics.targets_error,
+            invalid_input: input.invalidInputs.length,
+            rate_limited: fatal instanceof RateLimitFatalError ? 1 : 0,
+            transport_failure: fatal instanceof TransportFatalError ? 1 : 0,
+        },
         resumed,
         started_at: startedAt.toISOString(),
         updated_at: new Date().toISOString(),
@@ -462,6 +511,8 @@ async function main(): Promise<void> {
     }
 
     const queue = input.targets.filter((t) => !doneTargets.has(targetKey(t)));
+    /** Targets that reached an outcome (delivered, no ads, error, dropped, or already done before a restart). */
+    const settled = new Set<string>(doneTargets);
     if (queue.length === 0) {
         await persist();
         await Actor.exit(`All ${doneTargets.size} target(s) were already delivered before this restart; nothing left to do. ${summaryLine()}`);
@@ -480,6 +531,7 @@ async function main(): Promise<void> {
                 await recordError(target, `internal error: ${(err as Error).message}`, true);
                 outcome = 'error';
             }
+            if (outcome !== 'stopped') settled.add(targetKey(target));
             // Only delivered targets are remembered; errored and undelivered ones are retried on a restart.
             if (outcome === 'delivered' || outcome === 'no_ads') {
                 doneTargets.add(targetKey(target));
@@ -496,6 +548,24 @@ async function main(): Promise<void> {
     await persist();
     await updateStatus(true);
 
+    // Stopped by the consecutive-block / transport guard: targets that never got an outcome get an uncharged
+    // error row (check/both mode) so the dataset shows which domains were not checked.
+    let partialStop: string | null = null;
+    if (fatal && !metrics.aborted) {
+        const f = fatal as RateLimitFatalError | TransportFatalError;
+        const deliveredBefore = metrics.targets_ok + metrics.targets_no_ads;
+        if (fatalOutcome(deliveredBefore) === 'succeed_partial') {
+            const reason = `not checked: run stopped early (${f.message})`;
+            for (const t of input.targets) {
+                if (settled.has(targetKey(t))) continue;
+                settled.add(targetKey(t));
+                await recordError(t, reason, true);
+            }
+            partialStop = f.message;
+            await persist();
+        }
+    }
+
     const processed = processedCount();
     const succeeded = metrics.targets_ok + metrics.targets_no_ads;
     const rows = metrics.domain_rows_pushed + metrics.ad_rows_pushed;
@@ -503,6 +573,10 @@ async function main(): Promise<void> {
     const [topError] = [...errorsByMessage.entries()].sort((a, b) => b[1] - a[1])[0] ?? ['unknown error'];
     log.info(summary, { metrics: snapshot() });
 
+    if (partialStop) {
+        await Actor.exit(`Partial result: stopped early (${partialStop}). Delivered targets are in the dataset; unchecked targets are error rows and were not charged. Rerun later to retry them. ${summaryLine()}`);
+        return;
+    }
     if (fatal) {
         const f = fatal as RateLimitFatalError | TransportFatalError;
         const detail = f instanceof RateLimitFatalError ? `${f.consecutiveBlocked} consecutive blocked requests` : `${f.consecutiveFailures} consecutive transport failures`;
@@ -538,5 +612,11 @@ try {
     await main();
 } catch (err) {
     log.exception(err as Error, 'Actor failed');
-    await Actor.fail(`Actor failed: ${(err as Error).message}`);
+    const message = redactUrl(`Actor failed: ${(err as Error).message}`);
+    try {
+        await Actor.setValue('OUTPUT', earlyFailureOutput('internal_error', message, new Date()));
+    } catch {
+        /* best effort */
+    }
+    await Actor.fail(message);
 }

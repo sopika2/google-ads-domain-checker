@@ -54,7 +54,19 @@ describe('resolveRegion', () => {
 
     it('rejects unknown values with a helpful message', () => {
         expect(() => resolveRegion('ZZ')).toThrow(/Unknown region "ZZ"/);
-        expect(() => resolveRegion('USA')).toThrow(/alpha-2/);
+        expect(() => resolveRegion('USAA')).toThrow(/alpha-2/); // 'USA' is now an alias of US
         expect(() => resolveRegion(840)).toThrow(/must be a string/);
+    });
+});
+
+describe('region aliases', () => {
+    it('maps UK, GBR, USA and EL to the ISO alpha-2 codes', () => {
+        expect(resolveRegion('UK')).toEqual({ label: 'GB', code: 2826 });
+        expect(resolveRegion(' uk ')).toEqual({ label: 'GB', code: 2826 });
+        expect(resolveRegion('U.K.')).toEqual({ label: 'GB', code: 2826 });
+        expect(resolveRegion('gbr')).toEqual({ label: 'GB', code: 2826 });
+        expect(resolveRegion('USA')).toEqual({ label: 'US', code: 2840 });
+        expect(resolveRegion('EL')).toEqual({ label: 'GR', code: 2300 });
+        expect(resolveRegion('GB')).toEqual({ label: 'GB', code: 2826 });
     });
 });

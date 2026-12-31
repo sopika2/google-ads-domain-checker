@@ -42,6 +42,23 @@ export function normalizeDomain(raw: unknown): string | null {
     return host;
 }
 
+/**
+ * Accept a JSON array, or a single string pasted from a spreadsheet or a text field, where entries are
+ * separated by commas, semicolons or newlines (array items may themselves hold several entries).
+ * Returns null for anything else (undefined, numbers, objects).
+ */
+export function toEntryList(list: unknown): unknown[] | null {
+    const split = (s: string): string[] => s.split(/[\s]*[,;\r\n]+[\s]*/).filter((part) => part !== '');
+    if (typeof list === 'string') return split(list);
+    if (!Array.isArray(list)) return null;
+    const out: unknown[] = [];
+    for (const item of list) {
+        if (typeof item === 'string' && /[,;\r\n]/.test(item)) out.push(...split(item.trim()));
+        else out.push(item);
+    }
+    return out;
+}
+
 export interface NormalizedList {
     values: string[];
     invalid: string[];
@@ -52,8 +69,9 @@ export function normalizeDomains(list: unknown): NormalizedList {
     const values: string[] = [];
     const invalid: string[] = [];
     const seen = new Set<string>();
-    if (!Array.isArray(list)) return { values, invalid };
-    for (const raw of list) {
+    const items = toEntryList(list);
+    if (items === null) return { values, invalid };
+    for (const raw of items) {
         const host = normalizeDomain(raw);
         if (!host) {
             if (typeof raw === 'string' && raw.trim()) invalid.push(raw);
@@ -83,8 +101,9 @@ export function normalizeAdvertiserIds(list: unknown): NormalizedList {
     const values: string[] = [];
     const invalid: string[] = [];
     const seen = new Set<string>();
-    if (!Array.isArray(list)) return { values, invalid };
-    for (const raw of list) {
+    const items = toEntryList(list);
+    if (items === null) return { values, invalid };
+    for (const raw of items) {
         const id = normalizeAdvertiserId(raw);
         if (!id) {
             if (typeof raw === 'string' && raw.trim()) invalid.push(raw);

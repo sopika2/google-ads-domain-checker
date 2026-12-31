@@ -64,6 +64,7 @@ function makeClient(transport: Transport, overrides: Partial<ConstructorParamete
         },
         log: { debug: () => undefined, info: () => undefined, warning: () => undefined },
         sessionSalt: 'test',
+        random: () => 0, // no jitter unless a test asks for it
         ...overrides,
     });
     return { client, sleeps, proxyCalls, tick: (ms: number) => (clock += ms) };
@@ -273,5 +274,66 @@ describe('AtcClient retry policy', () => {
         const { client } = makeClient(transport);
         await client.fetchTarget(nike, { maxCreatives: 100 });
         expect(client.metrics).toMatchObject({ transient_errors: 1, captcha_redirects: 0, sessions_opened: 1 });
+    });
+});
+
+describe('proxy fatal detection', () => {
+    it('recognises real proxy refusals but not an unrelated 407 in a message', async () => {
+        const { isProxyFatalMessage } = await import('../src/atc.js');
+        for (const m of [
+            'Proxy responded with 407 Proxy Authentication Required',
+            'Response code 407 (Proxy Authentication Required)',
+            'Proxy authentication required',
+            'Invalid proxy URL protocol',
+            'Request failed with status code 407',
+        ]) {
+            expect(isProxyFatalMessage(m), m).toBe(true);
+        }
+        for (const m of [
+            'Timeout awaiting request for 4071ms',
+            'connect ECONNREFUSED 10.0.0.1:4070',
+            'socket hang up after 407 ms',
+            'read ECONNRESET',
+        ]) {
+            expect(isProxyFatalMessage(m), m).toBe(false);
+        }
+    });
+});
+
+describe('Retry-After, jitter and the shared cooldown', () => {
+    it('parses Retry-After seconds and HTTP dates, caps it and ignores junk', async () => {
+        const { parseRetryAfter, MAX_RETRY_AFTER_MS } = await import('../src/atc.js');
+        const now = Date.parse('2026-10-29T00:00:00Z');
+        expect(parseRetryAfter('3', now)).toBe(3000);
+        expect(parseRetryAfter('Thu, 29 Oct 2026 00:00:05 GMT', now)).toBe(5000);
+        expect(parseRetryAfter('Thu, 29 Oct 2026 00:00:00 GMT', now + 5000)).toBe(0);
+        expect(parseRetryAfter('3600', now)).toBe(MAX_RETRY_AFTER_MS);
+        expect(parseRetryAfter('soon', now)).toBeNull();
+        expect(parseRetryAfter(undefined, now)).toBeNull();
+    });
+
+    it('waits at least as long as Retry-After before retrying a 429', async () => {
+        const { transport } = scripted([() => status(429, '', { 'retry-after': '7' }), () => ok(nikePage1)]);
+        const { client, sleeps } = makeClient(transport);
+        await client.fetchTarget(nike, { maxCreatives: 100 });
+        expect(sleeps).toContain(7000);
+    });
+
+    it('adds jitter to retry waits', async () => {
+        const { transport } = scripted([() => status(503), () => ok(nikePage1)]);
+        const { client, sleeps } = makeClient(transport, { random: () => 0.5 });
+        await client.fetchTarget(nike, { maxCreatives: 100 });
+        expect(sleeps).toEqual([2500]); // 2000 + 50% * 0.5 * 2000
+    });
+
+    it('holds back other workers while one worker is backing off after a block', async () => {
+        const { transport } = scripted([() => status(429), () => ok(nikePage1), () => ok(nikePage1)]);
+        const { client, sleeps } = makeClient(transport);
+        const adidas: Target = { kind: 'domain', value: 'adidas.com' };
+        const first = client.fetchTarget(nike, { maxCreatives: 100 });
+        const second = client.fetchTarget(adidas, { maxCreatives: 100 });
+        await Promise.all([first, second]);
+        expect(client.metrics.shared_cooldown_waits).toBeGreaterThanOrEqual(1);
+        expect(sleeps).toContain(2000);
     });
 });
