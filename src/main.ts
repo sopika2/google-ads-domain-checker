@@ -21,7 +21,7 @@ import {
 } from './atc.js';
 import { diffCreatives, type DiffResult } from './changes.js';
 import { buildAdRow, buildCheckRow, buildEndedAdRow, buildErrorRow, type DeriveContext } from './derive.js';
-import { planFetch, resolveInput, TARGET_SOFT_CAP } from './input.js';
+import { noTargetsMessage, planFetch, resolveInput, TARGET_SOFT_CAP } from './input.js';
 import type { ActorInput, AdRow, CheckRow, DomainState, RunMetrics, Target } from './types.js';
 
 export const EVENT_DOMAIN_CHECK = 'domain-check';
@@ -131,7 +131,7 @@ async function main(): Promise<void> {
         log.warning(`Soft cap: only the first ${TARGET_SOFT_CAP} targets are processed; ${input.truncatedTargets} were dropped. Split the list across runs.`);
     }
     if (input.targets.length === 0) {
-        await Actor.fail('No valid targets: provide at least one domain in "domains" (or an AR... id in "advertiserIds").');
+        await Actor.fail(noTargetsMessage(rawInput, input.invalidInputs));
         return;
     }
 

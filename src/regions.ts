@@ -26,6 +26,15 @@ export function supportedRegions(): string[] {
     return Object.keys(ISO_NUMERIC_BY_ALPHA2).sort();
 }
 
+/** Common non-ISO spellings mapped to the ISO 3166-1 alpha-2 code the Transparency Center uses. */
+export const REGION_ALIASES: Readonly<Record<string, string>> = Object.freeze({
+    UK: 'GB',
+    'U.K': 'GB',
+    GBR: 'GB',
+    USA: 'US',
+    EL: 'GR',
+});
+
 const ANYWHERE_ALIASES = new Set(['', 'anywhere', 'all', 'global', 'worldwide', 'any']);
 
 /** Resolve the `region` input. Throws a descriptive error for unknown values. */
@@ -34,11 +43,13 @@ export function resolveRegion(input: unknown): ResolvedRegion {
     if (typeof input !== 'string') throw new Error(`region must be a string, got ${typeof input}`);
     const trimmed = input.trim();
     if (ANYWHERE_ALIASES.has(trimmed.toLowerCase())) return { label: ANYWHERE, code: null };
-    const code = regionCodeFor(trimmed);
+    const upper = trimmed.toUpperCase().replace(/\.+$/, '');
+    const alpha2 = REGION_ALIASES[upper] ?? upper;
+    const code = regionCodeFor(alpha2);
     if (code === undefined) {
         throw new Error(
             `Unknown region "${input}". Use an ISO 3166-1 alpha-2 country code such as US, GB, DE or HU, or "anywhere".`,
         );
     }
-    return { label: trimmed.toUpperCase(), code };
+    return { label: alpha2, code };
 }
